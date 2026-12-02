@@ -1,0 +1,13 @@
+name: Invoice CI quiet run
+description: Runs an invoice-app CI command and prints only a pass/fail summary (the repo is private).
+inputs:
+  command:
+    description: Shell command to run in the invoice-app checkout
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        CMD: ${{ inputs.command }}
+      run: bash "$GITHUB_ACTION_PATH/quiet-run.sh" bash -c "$CMD"

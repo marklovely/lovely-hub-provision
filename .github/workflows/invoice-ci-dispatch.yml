@@ -1,0 +1,326 @@
+name: Invoice CI dispatch
+
+# invoice-app (private) CI on GitHub-hosted runners, which are free for this
+# public repo. invoice-app's ci.yml starts this with workflow_dispatch and each
+# job reports back as a commit status (ci/...) on the invoice-app commit.
+#
+# This repo is public, so its logs and artifacts are world-readable:
+#   - test commands run through invoice-quiet-run, which keeps the output on the
+#     runner and prints only pass/fail counts (no source, no sample data)
+#   - nothing is uploaded as an artifact and nothing is cached
+#   - the checkout token is only passed to actions/checkout and the status
+#     action (masked by Actions), and is not left in .git/config
+#   - only people with write access here can start workflow_dispatch
+# Full logs for a failure: run "CI full logs (VPS)" in invoice-app.
+#
+# Secret: INVOICE_APP_CI_TOKEN, a fine-grained PAT on marklovely/invoice-app with
+# Contents: Read and Commit statuses: Read and write. (Falls back to
+# HOME_DASHBOARD_DISPATCH_TOKEN if invoice-app is added to that PAT.)
+
+on:
+  workflow_dispatch:
+    inputs:
+      checkout_sha:
+        description: invoice-app commit to test
+        required: true
+        type: string
+      head_ref:
+        description: Branch name (for the run title only)
+        required: false
+        type: string
+        default: ''
+
+run-name: Invoice CI ${{ inputs.head_ref }} ${{ inputs.checkout_sha }}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: invoice-ci-${{ inputs.head_ref || inputs.checkout_sha }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: ci/lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: marklovely/lovely-hub-provision/.github/actions/invoice-status@main
+        with:
+          token: ${{ secrets.INVOICE_APP_CI_TOKEN || secrets.HOME_DASHBOARD_DISPATCH_TOKEN }}
+          sha: ${{ inputs.checkout_sha }}
+          context: ci/lint
+          state: pending
+      - uses: actions/checkout@v4
+        with:
+          repository: marklovely/invoice-app
+          token: ${{ secrets.INVOICE_APP_CI_TOKEN || secrets.HOME_DASHBOARD_DISPATCH_TOKEN }}
+          ref: ${{ inputs.checkout_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.x
+      - uses: marklovely/lovely-hub-provision/.github/actions/invoice-quiet-run@main
+        with:
+          command: npm --prefix frontend ci && npm --prefix frontend run lint && npm --prefix backend ci && (npm --prefix backend run lint || echo 'backend lint issues (not blocking)') && node --test scripts/ci/self-hosted-runners.test.js
+      - uses: marklovely/lovely-hub-provision/.github/actions/invoice-status@main
+        if: always()
+        with:
+          token: ${{ secrets.INVOICE_APP_CI_TOKEN || secrets.HOME_DASHBOARD_DISPATCH_TOKEN }}
+          sha: ${{ inputs.checkout_sha }}
+          context: ci/lint
+          state: ${{ job.status }}
+
+  backend-unit:
+    name: ci/backend-unit-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: marklovely/lovely-hub-provision/.github/actions/invoice-status@main
+        with:
+          token: ${{ secrets.INVOICE_APP_CI_TOKEN || secrets.HOME_DASHBOARD_DISPATCH_TOKEN }}
+          sha: ${{ inputs.checkout_sha }}
+          context: ci/backend-unit-tests
+          state: pending
+      - uses: actions/checkout@v4
+        with:
+          repository: marklovely/invoice-app
+          token: ${{ secrets.INVOICE_APP_CI_TOKEN || secrets.HOME_DASHBOARD_DISPATCH_TOKEN }}
+          ref: ${{ inputs.checkout_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.x
+      - uses: marklovely/lovely-hub-provision/.github/actions/invoice-quiet-run@main
+        with:
+          command: npm --prefix backend ci && npm --prefix backend run test:unit
+      - uses: marklovely/lovely-hub-provision/.github/actions/invoice-status@main
+        if: always()
+        with:
+          token: ${{ secrets.INVOICE_APP_CI_TOKEN || secrets.HOME_DASHBOARD_DISPATCH_TOKEN }}
+          sha: ${{ inputs.checkout_sha }}
+          context: ci/backend-unit-tests
+          state: ${{ job.status }}
+
+  backend-db:
+    name: ci/backend-db-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:14-alpine
+        env:
+          POSTGRES_USER: invoice_test
+          POSTGRES_PASSWORD: invoice_test
+          POSTGRES_DB: invoice_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U invoice_test"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - uses: marklovely/lovely-hub-provision/.github/actions/invoice-status@main
+        with:
+          token: ${{ secrets.INVOICE_APP_CI_TOKEN || secrets.HOME_DASHBOARD_DISPATCH_TOKEN }}
+          sha: ${{ inputs.checkout_sha }}
+          context: ci/backend-db-tests
+          state: pending
+      - uses: actions/checkout@v4
+        with:
+          repository: marklovely/invoice-app
+          token: ${{ secrets.INVOICE_APP_CI_TOKEN || secrets.HOME_DASHBOARD_DISPATCH_TOKEN }}
+          ref: ${{ inputs.checkout_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.x
+      - uses: marklovely/lovely-hub-provision/.github/actions/invoice-quiet-run@main
+        env:
+          DB_HOST: 127.0.0.1
+          DB_PORT: 5432
+          DB_USER: invoice_test
+          DB_PASSWORD: invoice_test
+          DB_NAME: invoice_test
+        with:
+          command: npm --prefix backend ci && npm --prefix backend run test:db -- --ci
+      - uses: marklovely/lovely-hub-provision/.github/actions/invoice-status@main
+        if: always()
+        with:
+          token: ${{ secrets.INVOICE_APP_CI_TOKEN || secrets.HOME_DASHBOARD_DISPATCH_TOKEN }}
+          sha: ${{ inputs.checkout_sha }}
+          context: ci/backend-db-tests
+          state: ${{ job.status }}
+
+  frontend:
+    name: ci/frontend-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: marklovely/lovely-hub-provision/.github/actions/invoice-status@main
+        with:
+          token: ${{ secrets.INVOICE_APP_CI_TOKEN || secrets.HOME_DASHBOARD_DISPATCH_TOKEN }}
+          sha: ${{ inputs.checkout_sha }}
+          context: ci/frontend-tests
+          state: pending
+      - uses: actions/checkout@v4
+        with:
+          repository: marklovely/invoice-app
+          token: ${{ secrets.INVOICE_APP_CI_TOKEN || secrets.HOME_DASHBOARD_DISPATCH_TOKEN }}
+          ref: ${{ inputs.checkout_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.x
+      - uses: marklovely/lovely-hub-provision/.github/actions/invoice-quiet-run@main
+        with:
+          command: npm --prefix frontend ci && npm --prefix frontend test -- --ci
+      - uses: marklovely/lovely-hub-provision/.github/actions/invoice-status@main
+        if: always()
+        with:
+          token: ${{ secrets.INVOICE_APP_CI_TOKEN || secrets.HOME_DASHBOARD_DISPATCH_TOKEN }}
+          sha: ${{ inputs.checkout_sha }}
+          context: ci/frontend-tests
+          state: ${{ job.status }}
+
+  playwright:
+    name: ci/playwright
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: marklovely/lovely-hub-provision/.github/actions/invoice-status@main
+        with:
+          token: ${{ secrets.INVOICE_APP_CI_TOKEN || secrets.HOME_DASHBOARD_DISPATCH_TOKEN }}
+          sha: ${{ inputs.checkout_sha }}
+          context: ci/playwright
+          state: pending
+      - uses: actions/checkout@v4
+        with:
+          repository: marklovely/invoice-app
+          token: ${{ secrets.INVOICE_APP_CI_TOKEN || secrets.HOME_DASHBOARD_DISPATCH_TOKEN }}
+          ref: ${{ inputs.checkout_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.x
+      - uses: marklovely/lovely-hub-provision/.github/actions/invoice-quiet-run@main
+        with:
+          command: npm ci --prefix e2e && npm ci --prefix frontend && npm ci --prefix backend && npx --prefix e2e playwright install --with-deps chromium && npm run test:e2e
+      - uses: marklovely/lovely-hub-provision/.github/actions/invoice-status@main
+        if: always()
+        with:
+          token: ${{ secrets.INVOICE_APP_CI_TOKEN || secrets.HOME_DASHBOARD_DISPATCH_TOKEN }}
+          sha: ${{ inputs.checkout_sha }}
+          context: ci/playwright
+          state: ${{ job.status }}
+
+  backup:
+    name: ci/backup-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: marklovely/lovely-hub-provision/.github/actions/invoice-status@main
+        with:
+          token: ${{ secrets.INVOICE_APP_CI_TOKEN || secrets.HOME_DASHBOARD_DISPATCH_TOKEN }}
+          sha: ${{ inputs.checkout_sha }}
+          context: ci/backup-tests
+          state: pending
+      - uses: actions/checkout@v4
+        with:
+          repository: marklovely/invoice-app
+          token: ${{ secrets.INVOICE_APP_CI_TOKEN || secrets.HOME_DASHBOARD_DISPATCH_TOKEN }}
+          ref: ${{ inputs.checkout_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.x
+      - uses: marklovely/lovely-hub-provision/.github/actions/invoice-quiet-run@main
+        with:
+          command: backup/test/run.sh
+      - uses: marklovely/lovely-hub-provision/.github/actions/invoice-status@main
+        if: always()
+        with:
+          token: ${{ secrets.INVOICE_APP_CI_TOKEN || secrets.HOME_DASHBOARD_DISPATCH_TOKEN }}
+          sha: ${{ inputs.checkout_sha }}
+          context: ci/backup-tests
+          state: ${{ job.status }}
+
+  cloudflare-worker:
+    name: ci/cloudflare-worker-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: marklovely/lovely-hub-provision/.github/actions/invoice-status@main
+        with:
+          token: ${{ secrets.INVOICE_APP_CI_TOKEN || secrets.HOME_DASHBOARD_DISPATCH_TOKEN }}
+          sha: ${{ inputs.checkout_sha }}
+          context: ci/cloudflare-worker-tests
+          state: pending
+      - uses: actions/checkout@v4
+        with:
+          repository: marklovely/invoice-app
+          token: ${{ secrets.INVOICE_APP_CI_TOKEN || secrets.HOME_DASHBOARD_DISPATCH_TOKEN }}
+          ref: ${{ inputs.checkout_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.x
+      - uses: marklovely/lovely-hub-provision/.github/actions/invoice-quiet-run@main
+        with:
+          command: npm ci --prefix cloudflare && npm --prefix cloudflare test
+      - uses: marklovely/lovely-hub-provision/.github/actions/invoice-status@main
+        if: always()
+        with:
+          token: ${{ secrets.INVOICE_APP_CI_TOKEN || secrets.HOME_DASHBOARD_DISPATCH_TOKEN }}
+          sha: ${{ inputs.checkout_sha }}
+          context: ci/cloudflare-worker-tests
+          state: ${{ job.status }}
+
+  cloudflare-d1:
+    name: ci/cloudflare-d1-copy-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:14-alpine
+        env:
+          POSTGRES_USER: schema
+          POSTGRES_PASSWORD: schema
+          POSTGRES_DB: schema_build
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U schema"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - uses: marklovely/lovely-hub-provision/.github/actions/invoice-status@main
+        with:
+          token: ${{ secrets.INVOICE_APP_CI_TOKEN || secrets.HOME_DASHBOARD_DISPATCH_TOKEN }}
+          sha: ${{ inputs.checkout_sha }}
+          context: ci/cloudflare-d1-copy-tests
+          state: pending
+      - uses: actions/checkout@v4
+        with:
+          repository: marklovely/invoice-app
+          token: ${{ secrets.INVOICE_APP_CI_TOKEN || secrets.HOME_DASHBOARD_DISPATCH_TOKEN }}
+          ref: ${{ inputs.checkout_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.x
+      - uses: marklovely/lovely-hub-provision/.github/actions/invoice-quiet-run@main
+        env:
+          BUILD_DATABASE_URL: postgres://schema:schema@127.0.0.1:5432/schema_build
+          COPY_TEST_DATABASE_URL: postgres://schema:schema@127.0.0.1:5432/schema_build
+        with:
+          command: npm ci --prefix cloudflare && npm ci --prefix backend && npm --prefix cloudflare run schema:generate -- --check && npm --prefix cloudflare run test:scripts
+      - uses: marklovely/lovely-hub-provision/.github/actions/invoice-status@main
+        if: always()
+        with:
+          token: ${{ secrets.INVOICE_APP_CI_TOKEN || secrets.HOME_DASHBOARD_DISPATCH_TOKEN }}
+          sha: ${{ inputs.checkout_sha }}
+          context: ci/cloudflare-d1-copy-tests
+          state: ${{ job.status }}
