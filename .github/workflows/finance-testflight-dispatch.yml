@@ -1,0 +1,204 @@
+name: Finance TestFlight dispatch
+
+# Builds the private marklovely/finance-app iOS app with Xcode 27 and uploads it
+# to App Store Connect (TestFlight), on GitHub-hosted macOS runners, which are
+# free for this public repo. finance-app's release.yml starts this with
+# workflow_dispatch after it bumps the version, and this job reports back as the
+# commit status testflight/upload on the finance-app commit.
+#
+# This repo is public, so its logs are world-readable:
+#   - the fastlane/xcodebuild output stays on the runner; the log shows only the
+#     version, build number and, on failure, the error lines
+#   - nothing is uploaded as an artifact and nothing is cached
+#   - signing files are written to the runner's temp folder and removed; the
+#     keychain is deleted at the end
+#   - tokens are only passed to actions/checkout and gh (masked by Actions) and
+#     not left in .git/config
+#   - only people with write access here can start workflow_dispatch, and
+#     secrets are never given to pull requests from forks
+#
+# Secrets (setup steps: .github/TESTFLIGHT.md in finance-app):
+#   FINANCE_APP_CI_TOKEN     fine-grained PAT on marklovely/finance-app with
+#                            Contents: Read and Commit statuses: Read and write
+#   ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_P8          App Store Connect API key
+#   DIST_CERT_P12_BASE64, DIST_CERT_PASSWORD       Apple Distribution certificate
+#   APPSTORE_PROFILE_BASE64                        App Store provisioning profile
+
+on:
+  workflow_dispatch:
+    inputs:
+      checkout_sha:
+        description: finance-app commit to build (the release commit)
+        required: true
+        type: string
+      version:
+        description: App version, e.g. 1.2.0 (for the run title and the upload)
+        required: true
+        type: string
+      build:
+        description: Build number in that commit (raised automatically if already used)
+        required: true
+        type: string
+
+run-name: Finance TestFlight ${{ inputs.version }} (${{ inputs.build }})
+
+permissions:
+  contents: read
+
+# One upload at a time, so two releases can't pick the same build number.
+concurrency:
+  group: finance-testflight
+  cancel-in-progress: false
+
+jobs:
+  upload:
+    name: testflight/upload
+    # GitHub's Xcode 27 image (macOS 27, Apple Silicon, standard size: free on
+    # public repos). Uploads must use the iOS 27 SDK from April 2027.
+    runs-on: xcode-27
+    timeout-minutes: 45
+    env:
+      FASTLANE_SKIP_UPDATE_CHECK: "1"
+      FASTLANE_HIDE_CHANGELOG: "1"
+      FASTLANE_OPT_OUT_USAGE: "1"
+      FASTLANE_DISABLE_COLORS: "1"
+      LC_ALL: en_US.UTF-8
+      LANG: en_US.UTF-8
+      SHA: ${{ inputs.checkout_sha }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Mark the finance-app commit as building
+        env:
+          GH_TOKEN: ${{ secrets.FINANCE_APP_CI_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::Set the FINANCE_APP_CI_TOKEN secret (see .github/TESTFLIGHT.md in finance-app)."
+            exit 1
+          fi
+          gh api "repos/marklovely/finance-app/statuses/$SHA" -f state=pending -f context=testflight/upload \
+            -f description="Building ${{ inputs.version }} on public CI" -f target_url="$RUN_URL" >/dev/null
+
+      - name: Check secrets
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          DIST_CERT_P12_BASE64: ${{ secrets.DIST_CERT_P12_BASE64 }}
+          DIST_CERT_PASSWORD: ${{ secrets.DIST_CERT_PASSWORD }}
+          APPSTORE_PROFILE_BASE64: ${{ secrets.APPSTORE_PROFILE_BASE64 }}
+        run: |
+          missing=""
+          for name in ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_P8 DIST_CERT_P12_BASE64 DIST_CERT_PASSWORD APPSTORE_PROFILE_BASE64; do
+            [ -n "${!name}" ] || missing="$missing $name"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Missing secrets in lovely-hub-provision:$missing. See .github/TESTFLIGHT.md in finance-app."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          repository: marklovely/finance-app
+          token: ${{ secrets.FINANCE_APP_CI_TOKEN }}
+          ref: ${{ inputs.checkout_sha }}
+          persist-credentials: false
+
+      - name: Install signing certificate and profile
+        id: signing
+        env:
+          DIST_CERT_P12_BASE64: ${{ secrets.DIST_CERT_P12_BASE64 }}
+          DIST_CERT_PASSWORD: ${{ secrets.DIST_CERT_PASSWORD }}
+          APPSTORE_PROFILE_BASE64: ${{ secrets.APPSTORE_PROFILE_BASE64 }}
+        run: |
+          set -euo pipefail
+          cert="$RUNNER_TEMP/dist.p12"
+          profile="$RUNNER_TEMP/appstore.mobileprovision"
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          keychain_password="$(openssl rand -hex 24)"
+          echo "::add-mask::$keychain_password"
+          echo "keychain=$keychain" >> "$GITHUB_OUTPUT"
+
+          printf '%s' "$DIST_CERT_P12_BASE64" | base64 --decode > "$cert"
+          printf '%s' "$APPSTORE_PROFILE_BASE64" | base64 --decode > "$profile"
+
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$cert" -P "$DIST_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$keychain" >/dev/null
+          security set-key-partition-list -S apple-tool:,apple: -k "$keychain_password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          rm -f "$cert"
+
+          # Read the profile's name and UUID, then install it where Xcode looks.
+          security cms -D -i "$profile" > "$RUNNER_TEMP/profile.plist" 2>/dev/null
+          name="$(/usr/libexec/PlistBuddy -c 'Print :Name' "$RUNNER_TEMP/profile.plist")"
+          uuid="$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$RUNNER_TEMP/profile.plist")"
+          expires="$(/usr/libexec/PlistBuddy -c 'Print :ExpirationDate' "$RUNNER_TEMP/profile.plist")"
+          for dir in "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles" "$HOME/Library/MobileDevice/Provisioning Profiles"; do
+            mkdir -p "$dir"
+            cp "$profile" "$dir/$uuid.mobileprovision"
+          done
+          rm -f "$profile" "$RUNNER_TEMP/profile.plist"
+          echo "profile_name=$name" >> "$GITHUB_OUTPUT"
+          echo "Signing installed. Profile expires $expires."
+
+      - name: Build and upload to App Store Connect
+        id: upload
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          APP_VERSION: ${{ inputs.version }}
+          APP_BUILD: ${{ inputs.build }}
+          PROFILE_NAME: ${{ steps.signing.outputs.profile_name }}
+          IPA_DIR: ${{ runner.temp }}/ipa
+        run: |
+          set -uo pipefail
+          echo "$(xcodebuild -version | head -1), building finance-app ${SHA:0:7} as $APP_VERSION ($APP_BUILD)"
+          # finance-app is private: keep the build log on the runner and print
+          # only the lines that say what happened.
+          log="$RUNNER_TEMP/fastlane.log"
+          fastlane ios beta >"$log" 2>&1
+          code=$?
+          sed -E 's/\x1b\[[0-9;]*m//g' "$log" \
+            | grep -E 'uploading build [0-9]+|Successfully uploaded|Uploaded Lovely Finance|^\[[0-9:]+\]: (Latest upload|Version )' \
+            | sed -E 's/^\[[0-9:]+\]: //' | cut -c1-200 || true
+          if [ "$code" -ne 0 ]; then
+            echo "FAILED (exit $code). Error lines:"
+            sed -E 's/\x1b\[[0-9;]*m//g' "$log" \
+              | grep -E '^\[!\]|ERROR ITMS|\*\* ARCHIVE FAILED|error: |No (signing certificate|profile)|is not set' \
+              | sed -E "s#$GITHUB_WORKSPACE/##g" | cut -c1-200 | sort -u | head -40 || true
+          fi
+          rm -f "$log"
+          rm -rf "$IPA_DIR"
+          exit "$code"
+
+      - name: Summary
+        if: success()
+        run: |
+          echo "### Uploaded Lovely Finance ${{ inputs.version }} (${{ steps.upload.outputs.build }})" >> "$GITHUB_STEP_SUMMARY"
+          echo "It appears in TestFlight once Apple finishes processing, usually within 5 to 30 minutes." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report back to finance-app
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.FINANCE_APP_CI_TOKEN }}
+          STATUS: ${{ job.status }}
+          BUILD: ${{ steps.upload.outputs.build }}
+        run: |
+          [ -n "$GH_TOKEN" ] || exit 0
+          case "$STATUS" in
+            success)   state=success; desc="Uploaded ${{ inputs.version }} ($BUILD) to TestFlight" ;;
+            cancelled) state=error;   desc="Cancelled" ;;
+            *)         state=failure; desc="Build or upload failed - open Details" ;;
+          esac
+          gh api "repos/marklovely/finance-app/statuses/$SHA" -f state="$state" -f context=testflight/upload \
+            -f description="$desc" -f target_url="$RUN_URL" >/dev/null
+          echo "Status testflight/upload = $state on ${SHA:0:7}"
+
+      - name: Remove signing keychain
+        if: always()
+        run: |
+          if [ -n "${{ steps.signing.outputs.keychain }}" ]; then
+            security delete-keychain "${{ steps.signing.outputs.keychain }}" 2>/dev/null || true
+          fi
