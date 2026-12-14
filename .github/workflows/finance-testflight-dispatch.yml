@@ -1,7 +1,8 @@
 name: Finance TestFlight dispatch
 
-# Builds the private marklovely/finance-app iOS app with Xcode 27 and uploads it
-# to App Store Connect (TestFlight), on GitHub-hosted macOS runners, which are
+# Builds the private marklovely/finance-app iOS app with Xcode 27, uploads it
+# to App Store Connect (TestFlight) and submits it for App Store review with
+# manual release (it waits as Pending Developer Release until Mark releases it), on GitHub-hosted macOS runners, which are
 # free for this public repo. finance-app's release.yml starts this with
 # workflow_dispatch after it bumps the version, and this job reports back as the
 # commit status testflight/upload on the finance-app commit.
@@ -39,6 +40,11 @@ on:
         description: Build number in that commit (raised automatically if already used)
         required: true
         type: string
+      submit:
+        description: Submit for App Store review after the upload (release stays manual)
+        required: false
+        type: boolean
+        default: true
 
 run-name: Finance TestFlight ${{ inputs.version }} (${{ inputs.build }})
 
@@ -56,7 +62,7 @@ jobs:
     # GitHub's Xcode 27 image (macOS 27, Apple Silicon, standard size: free on
     # public repos). Uploads must use the iOS 27 SDK from April 2027.
     runs-on: xcode-27
-    timeout-minutes: 45
+    timeout-minutes: 90
     env:
       FASTLANE_SKIP_UPDATE_CHECK: "1"
       FASTLANE_HIDE_CHANGELOG: "1"
@@ -142,9 +148,27 @@ jobs:
           echo "profile_name=$name" >> "$GITHUB_OUTPUT"
           echo "Signing installed. Profile expires $expires."
 
-      - name: Build and upload to App Store Connect
+      - name: Read release notes
+        id: notes
+        env:
+          GH_TOKEN: ${{ secrets.FINANCE_APP_CI_TOKEN }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          # What's New = the PR titles from finance-app's GitHub release for this
+          # version, as bullets. Falls back to a generic line in the Fastfile.
+          notes="$(gh api "repos/marklovely/finance-app/releases/tags/v$VERSION" --jq .body 2>/dev/null \
+            | sed -nE 's/^\* (.*) by @[^ ]+ in https:.*$/• \1/p' | head -c 3500 || true)"
+          {
+            echo "text<<NOTES_EOF"
+            echo "$notes"
+            echo "NOTES_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build, upload and submit to App Store Connect
         id: upload
         env:
+          SUBMIT_FOR_REVIEW: ${{ inputs.submit }}
+          RELEASE_NOTES: ${{ steps.notes.outputs.text }}
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
@@ -161,7 +185,7 @@ jobs:
           fastlane ios beta >"$log" 2>&1
           code=$?
           sed -E 's/\x1b\[[0-9;]*m//g' "$log" \
-            | grep -E 'uploading build [0-9]+|Successfully uploaded|Uploaded Lovely Finance|^\[[0-9:]+\]: (Latest upload|Version )' \
+            | grep -E 'uploading build [0-9]+|Successfully uploaded|Uploaded Lovely Finance|Submitted [0-9.]+ \(|Not submitted for review|^\[[0-9:]+\]: (Latest upload|Version )' \
             | sed -E 's/^\[[0-9:]+\]: //' | cut -c1-200 || true
           if [ "$code" -ne 0 ]; then
             echo "FAILED (exit $code). Error lines:"
@@ -178,6 +202,10 @@ jobs:
         run: |
           echo "### Uploaded Lovely Finance ${{ inputs.version }} (${{ steps.upload.outputs.build }})" >> "$GITHUB_STEP_SUMMARY"
           echo "It appears in TestFlight once Apple finishes processing, usually within 5 to 30 minutes." >> "$GITHUB_STEP_SUMMARY"
+          case "${{ steps.upload.outputs.submitted }}" in
+            true)  echo "Submitted for App Store review. Release stays manual: press Release in App Store Connect once it's approved and you've tested it." >> "$GITHUB_STEP_SUMMARY" ;;
+            false) echo "**Not submitted for review** (see the log). Submit it by hand in App Store Connect." >> "$GITHUB_STEP_SUMMARY" ;;
+          esac
 
       - name: Report back to finance-app
         if: always()
@@ -185,10 +213,17 @@ jobs:
           GH_TOKEN: ${{ secrets.FINANCE_APP_CI_TOKEN }}
           STATUS: ${{ job.status }}
           BUILD: ${{ steps.upload.outputs.build }}
+          SUBMITTED: ${{ steps.upload.outputs.submitted }}
         run: |
           [ -n "$GH_TOKEN" ] || exit 0
           case "$STATUS" in
-            success)   state=success; desc="Uploaded ${{ inputs.version }} ($BUILD) to TestFlight" ;;
+            success)
+              state=success
+              case "$SUBMITTED" in
+                true)  desc="Uploaded ${{ inputs.version }} ($BUILD) and submitted for review" ;;
+                false) desc="Uploaded ${{ inputs.version }} ($BUILD); not submitted for review" ;;
+                *)     desc="Uploaded ${{ inputs.version }} ($BUILD) to TestFlight" ;;
+              esac ;;
             cancelled) state=error;   desc="Cancelled" ;;
             *)         state=failure; desc="Build or upload failed - open Details" ;;
           esac
