@@ -144,6 +144,8 @@ jobs:
             mkdir -p "$dir"
             cp "$profile" "$dir/$uuid.mobileprovision"
           done
+          icloud="$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:com.apple.developer.icloud-container-identifiers' "$RUNNER_TEMP/profile.plist" 2>/dev/null | tr -d ' \n' || true)"
+          echo "Profile iCloud containers: ${icloud:-none}"
           rm -f "$profile" "$RUNNER_TEMP/profile.plist"
           echo "profile_name=$name" >> "$GITHUB_OUTPUT"
           echo "Signing installed. Profile expires $expires."
