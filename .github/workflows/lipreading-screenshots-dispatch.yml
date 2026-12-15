@@ -1,0 +1,146 @@
+name: Lip Reading App Store screenshots
+
+# Takes the App Store screenshots of the private marklovely/LipReading iOS app
+# on GitHub's free macOS runners (this repo is public), or uploads reviewed ones
+# to App Store Connect. Started by hand (Actions > this workflow > Run workflow).
+#
+#   take    runs `fastlane ios screenshots` on the given LipReading branch and
+#           commits the PNGs in fastlane/screenshots back to that same branch,
+#           so they are reviewed privately in its LipReading pull request.
+#           Never on main.
+#   upload  runs `fastlane ios upload_screenshots` on the given branch (main once
+#           the screenshots are merged): replaces the screenshots of the version
+#           being prepared in App Store Connect. Nothing is submitted.
+#
+# This repo is public, so its logs are world-readable:
+#   - the screenshots are never uploaded as artifacts; they go only to the
+#     private LipReading branch
+#   - the fastlane/xcodebuild output stays on the runner; the log shows only the
+#     screenshot names and, on failure, the error lines
+#   - tokens are only passed to actions/checkout, gh and git (masked by Actions)
+#     and not left in .git/config
+#
+# Secrets:
+#   LIPREADING_CI_TOKEN   (or FINANCE_APP_CI_TOKEN) fine-grained PAT on
+#                         marklovely/LipReading. "take" needs
+#                         Contents: Read and write (it pushes the screenshots)
+#   ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_P8   App Store Connect API key ("upload")
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: LipReading branch (take - its screenshots are committed back to it; upload - use main)
+        required: true
+        type: string
+      action:
+        description: take = take screenshots, upload = send the branch's screenshots to App Store Connect
+        required: true
+        type: choice
+        options: [take, upload]
+        default: take
+
+run-name: Lip Reading screenshots (${{ inputs.action }} ${{ inputs.branch }})
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lipreading-screenshots
+  cancel-in-progress: false
+
+jobs:
+  screenshots:
+    name: screenshots/${{ inputs.action }}
+    runs-on: xcode-27
+    timeout-minutes: 60
+    env:
+      FASTLANE_SKIP_UPDATE_CHECK: "1"
+      FASTLANE_HIDE_CHANGELOG: "1"
+      FASTLANE_OPT_OUT_USAGE: "1"
+      FASTLANE_DISABLE_COLORS: "1"
+      LC_ALL: en_US.UTF-8
+      LANG: en_US.UTF-8
+      BRANCH: ${{ inputs.branch }}
+      ACTION: ${{ inputs.action }}
+    steps:
+      - name: Check inputs and secrets
+        env:
+          TOKEN: ${{ secrets.LIPREADING_CI_TOKEN || secrets.FINANCE_APP_CI_TOKEN }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          if ! printf '%s' "$BRANCH" | grep -Eq '^[A-Za-z0-9._/-]+$'; then
+            echo "::error::Branch name has characters that aren't allowed."; exit 1
+          fi
+          if [ "$ACTION" = take ] && [ "$BRANCH" = main ]; then
+            echo "::error::take commits to the branch, so it never runs on main. Use a PR branch."; exit 1
+          fi
+          missing=""
+          [ -n "$TOKEN" ] || missing="$missing LIPREADING_CI_TOKEN"
+          if [ "$ACTION" = upload ]; then
+            for name in ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_P8; do
+              [ -n "${!name}" ] || missing="$missing $name"
+            done
+          fi
+          if [ -n "$missing" ]; then
+            echo "::error::Missing secrets in lovely-hub-provision:$missing"; exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          repository: marklovely/LipReading
+          token: ${{ secrets.LIPREADING_CI_TOKEN || secrets.FINANCE_APP_CI_TOKEN }}
+          ref: ${{ inputs.branch }}
+          persist-credentials: false
+
+      - name: Take or upload the screenshots
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          set -uo pipefail
+          # sed reads all of the output (head would close the pipe and crash xcodebuild).
+          echo "$(xcodebuild -version | sed -n 1p), $ACTION on LipReading $BRANCH ($(git rev-parse --short HEAD))"
+          log="$RUNNER_TEMP/fastlane.log"
+          code=0
+          if [ "$ACTION" = take ]; then
+            fastlane ios screenshots >"$log" 2>&1 || code=$?
+          else
+            fastlane ios upload_screenshots >"$log" 2>&1 || code=$?
+          fi
+          sed -E 's/\x1b\[[0-9;]*m//g' "$log" \
+            | grep -E 'Taking screenshots on|Screenshot: |Uploading [0-9]+ screenshots|Uploaded [0-9]+ screenshots' \
+            | sed -E 's/^\[[0-9:]+\]: //' | cut -c1-200 || true
+          if [ "$code" -ne 0 ]; then
+            echo "FAILED (exit $code). Error lines:"
+            sed -E 's/\x1b\[[0-9;]*m//g' "$log" \
+              | grep -E '^\[!\]|error: |Failing tests|failed - |XCTAssert|not found|did not (appear|open|start)|Test Case .* failed' \
+              | sed -E "s#$GITHUB_WORKSPACE/##g" | cut -c1-200 | sort -u | head -40 || true
+          fi
+          rm -f "$log"
+          exit "$code"
+
+      - name: Commit the screenshots to the LipReading branch
+        if: inputs.action == 'take'
+        env:
+          TOKEN: ${{ secrets.LIPREADING_CI_TOKEN || secrets.FINANCE_APP_CI_TOKEN }}
+        run: |
+          set -euo pipefail
+          git add -A fastlane/screenshots
+          if git diff --cached --quiet; then
+            echo "The screenshots haven't changed."; exit 0
+          fi
+          count=$(git diff --cached --name-only | grep -c '\.png$' || true)
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -q -m "chore: update App Store screenshots [skip ci]"
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::$auth"
+          git -c http.extraheader="AUTHORIZATION: basic $auth" \
+              push -q https://github.com/marklovely/LipReading.git "HEAD:refs/heads/$BRANCH"
+          echo "Committed $count changed screenshots to LipReading $BRANCH ($(git rev-parse --short HEAD))"
+          echo "### Screenshots committed to LipReading \`$BRANCH\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "Review them in that branch's pull request." >> "$GITHUB_STEP_SUMMARY"
