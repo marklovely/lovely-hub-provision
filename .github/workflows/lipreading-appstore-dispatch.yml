@@ -164,12 +164,15 @@ jobs:
           IPA_DIR: ${{ runner.temp }}/ipa
         run: |
           set -uo pipefail
-          echo "$(xcodebuild -version | head -1), building LipReading ${SHA:0:7} as $APP_VERSION"
+          # sed reads all of the output (head would close the pipe and crash xcodebuild).
+          echo "$(xcodebuild -version | sed -n 1p), building LipReading ${SHA:0:7} as $APP_VERSION"
           # LipReading is private: keep the build log on the runner and print
           # only the lines that say what happened.
           log="$RUNNER_TEMP/fastlane.log"
-          fastlane ios release >"$log" 2>&1
-          code=$?
+          # The step shell runs with -e: keep a fastlane failure from ending the
+          # step before the error lines below are printed.
+          code=0
+          fastlane ios release >"$log" 2>&1 || code=$?
           sed -E 's/\x1b\[[0-9;]*m//g' "$log" \
             | grep -E 'uploading build [0-9]+|Successfully uploaded|Uploaded Lip Reading|Submitted [0-9.]+ \(|Not submitted for review|^\[[0-9:]+\]: (Latest upload|Version )' \
             | sed -E 's/^\[[0-9:]+\]: //' | cut -c1-200 || true
