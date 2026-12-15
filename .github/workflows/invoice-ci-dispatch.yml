@@ -206,7 +206,7 @@ jobs:
           node-version: 24.x
       - uses: marklovely/lovely-hub-provision/.github/actions/invoice-quiet-run@main
         with:
-          command: npm ci --prefix e2e && npm ci --prefix frontend && npm ci --prefix backend && npx --prefix e2e playwright install --with-deps chromium && npm run test:e2e
+          command: npm ci --prefix e2e && npm ci --prefix frontend && npm ci --prefix backend && npx --prefix e2e playwright install --with-deps chromium webkit && PW_WEBKIT=1 npm run test:e2e
       - uses: marklovely/lovely-hub-provision/.github/actions/invoice-status@main
         if: always()
         with:
