@@ -178,7 +178,7 @@ jobs:
           IPA_DIR: ${{ runner.temp }}/ipa
         run: |
           set -uo pipefail
-          echo "$(xcodebuild -version | head -1), building finance-app ${SHA:0:7} as $APP_VERSION ($APP_BUILD)"
+          echo "$(xcodebuild -version | sed -n 1p), building finance-app ${SHA:0:7} as $APP_VERSION ($APP_BUILD)"
           # finance-app is private: keep the build log on the runner and print
           # only the lines that say what happened.
           log="$RUNNER_TEMP/fastlane.log"
