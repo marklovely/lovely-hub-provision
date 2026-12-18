@@ -144,6 +144,8 @@ jobs:
             mkdir -p "$dir"
             cp "$profile" "$dir/$uuid.mobileprovision"
           done
+          icloud="$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:com.apple.developer.icloud-container-identifiers' "$RUNNER_TEMP/profile.plist" 2>/dev/null | tr -d ' \n' || true)"
+          echo "Profile iCloud containers: ${icloud:-none}"
           rm -f "$profile" "$RUNNER_TEMP/profile.plist"
           echo "profile_name=$name" >> "$GITHUB_OUTPUT"
           echo "Signing installed. Profile expires $expires."
@@ -178,19 +180,21 @@ jobs:
           IPA_DIR: ${{ runner.temp }}/ipa
         run: |
           set -uo pipefail
-          echo "$(xcodebuild -version | head -1), building finance-app ${SHA:0:7} as $APP_VERSION ($APP_BUILD)"
+          echo "$(xcodebuild -version | sed -n 1p), building finance-app ${SHA:0:7} as $APP_VERSION ($APP_BUILD)"
           # finance-app is private: keep the build log on the runner and print
           # only the lines that say what happened.
           log="$RUNNER_TEMP/fastlane.log"
-          fastlane ios beta >"$log" 2>&1
-          code=$?
+          # Actions runs this with bash -e: capture the exit code so a failure
+          # still reaches the error summary below instead of exiting here.
+          code=0
+          fastlane ios beta >"$log" 2>&1 || code=$?
           sed -E 's/\x1b\[[0-9;]*m//g' "$log" \
-            | grep -E 'uploading build [0-9]+|Successfully uploaded|Uploaded Lovely Finance|Submitted [0-9.]+ \(|Not submitted for review|^\[[0-9:]+\]: (Latest upload|Version )' \
+            | grep -E 'uploading build [0-9]+|Successfully uploaded|Uploaded Lovely Finance|Submitted [0-9.]+ \(|Not submitted for review|Not submitting|on TestFlight only|^\[[0-9:]+\]: (Latest upload|Version )' \
             | sed -E 's/^\[[0-9:]+\]: //' | cut -c1-200 || true
           if [ "$code" -ne 0 ]; then
             echo "FAILED (exit $code). Error lines:"
             sed -E 's/\x1b\[[0-9;]*m//g' "$log" \
-              | grep -E '^\[!\]|ERROR ITMS|\*\* ARCHIVE FAILED|error: |No (signing certificate|profile)|is not set' \
+              | grep -E '^\[!\]|ERROR ITMS|\*\* ARCHIVE FAILED|error: |No (signing certificate|profile)|is not set|provisioning profile|entitlement|Code ?[Ss]ign|Exit status|Error [A-Za-z]' \
               | sed -E "s#$GITHUB_WORKSPACE/##g" | cut -c1-200 | sort -u | head -40 || true
           fi
           rm -f "$log"
