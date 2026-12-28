@@ -1,0 +1,153 @@
+name: Lip Reading tests
+
+# Runs the unit and UI tests of the private marklovely/LipReading iOS app on up
+# to four of GitHub's free macOS runners at once (this repo is public). Started
+# by hand: Actions > this workflow > Run workflow.
+#
+# GitHub allows five macOS jobs at a time across the account. Four are used here
+# so a release can still start.
+#
+# Every Mac tests the same commit: the branch's newest when the run starts.
+# Starting a new run on a branch cancels the one before it. A failed test gets
+# one more try on the same Mac, and is reported as unreliable if it then passes.
+#
+# This repo is public, so its logs are world-readable:
+#   - the log shows only counts and timings; the xcodebuild output is not printed
+#   - test names and errors go to the private LipReading repo, on its
+#     test-results branch, linked from the commit status "tests"
+#   - nothing is uploaded as an artifact and nothing is cached
+#   - tokens are only given to the steps that need them, never to the tests, and
+#     are not left in .git/config
+#
+# Secrets:
+#   LIPREADING_CI_TOKEN   (or FINANCE_APP_CI_TOKEN) fine-grained PAT on
+#                         marklovely/LipReading with Contents and Commit
+#                         statuses: Read and write
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: LipReading branch to test
+        required: true
+        type: string
+      only:
+        description: Only these tests - class or test names, separated by commas (empty = all). Shown in the public log.
+        required: false
+        type: string
+        default: ""
+      repeat:
+        description: Run each test this many times, to check an unreliable one
+        required: false
+        type: choice
+        options: ["1", "3", "5", "10"]
+        default: "1"
+
+run-name: Lip Reading tests (${{ inputs.branch }})
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lipreading-tests-${{ inputs.branch }}
+  cancel-in-progress: true
+
+env:
+  BRANCH: ${{ inputs.branch }}
+  ONLY: ${{ inputs.only }}
+  REPEAT: ${{ inputs.repeat }}
+  RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.commit.outputs.sha }}
+      macs: ${{ steps.plan.outputs.macs }}
+      list: ${{ steps.plan.outputs.list }}
+    steps:
+      - name: Check inputs and secrets
+        env:
+          TOKEN: ${{ secrets.LIPREADING_CI_TOKEN || secrets.FINANCE_APP_CI_TOKEN }}
+        run: |
+          if ! printf '%s' "$BRANCH" | grep -Eq '^[A-Za-z0-9._/-]+$'; then
+            echo "::error::Branch name has characters that aren't allowed."; exit 1
+          fi
+          if ! printf '%s' "$ONLY" | grep -Eq '^[A-Za-z0-9_/, ]*$'; then
+            echo "::error::'only' takes class and test names separated by commas."; exit 1
+          fi
+          if [ -z "$TOKEN" ]; then
+            echo "::error::Set the LIPREADING_CI_TOKEN secret."; exit 1
+          fi
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: marklovely/LipReading
+          token: ${{ secrets.LIPREADING_CI_TOKEN || secrets.FINANCE_APP_CI_TOKEN }}
+          ref: ${{ inputs.branch }}
+          path: app
+          persist-credentials: false
+      - id: commit
+        run: echo "sha=$(git -C app rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Share out the tests
+        id: plan
+        env:
+          GH_TOKEN: ${{ secrets.LIPREADING_CI_TOKEN || secrets.FINANCE_APP_CI_TOKEN }}
+          SHA: ${{ steps.commit.outputs.sha }}
+        run: python3 .github/scripts/lipreading_tests.py plan --only "$ONLY" --sha "$SHA" --run-url "$RUN_URL"
+
+  test:
+    name: Mac ${{ matrix.mac }}
+    needs: plan
+    runs-on: xcode-27
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        mac: ${{ fromJSON(needs.plan.outputs.list) }}
+    env:
+      MAC: ${{ matrix.mac }}
+      MACS: ${{ needs.plan.outputs.macs }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: marklovely/LipReading
+          token: ${{ secrets.LIPREADING_CI_TOKEN || secrets.FINANCE_APP_CI_TOKEN }}
+          ref: ${{ needs.plan.outputs.sha }}
+          path: app
+          persist-credentials: false
+      - name: Build and test
+        run: |
+          python3 .github/scripts/lipreading_tests.py run --only "$ONLY" --repeat "$REPEAT" \
+            --mac "$MAC" --macs "$MACS" --out "$RUNNER_TEMP/results.json"
+      - name: Save the results privately
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ secrets.LIPREADING_CI_TOKEN || secrets.FINANCE_APP_CI_TOKEN }}
+        run: |
+          python3 .github/scripts/lipreading_tests.py upload --mac "$MAC" \
+            --run-id "$GITHUB_RUN_ID" --out "$RUNNER_TEMP/results.json"
+
+  results:
+    needs: [plan, test]
+    if: ${{ always() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Report to LipReading
+        env:
+          GH_TOKEN: ${{ secrets.LIPREADING_CI_TOKEN || secrets.FINANCE_APP_CI_TOKEN }}
+          SHA: ${{ needs.plan.outputs.sha }}
+          MACS: ${{ needs.plan.outputs.macs }}
+        run: |
+          python3 .github/scripts/lipreading_tests.py finish --macs "$MACS" --sha "$SHA" \
+            --branch "$BRANCH" --run-id "$GITHUB_RUN_ID" --run-url "$RUN_URL"
