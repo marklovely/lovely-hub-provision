@@ -37,6 +37,7 @@ UNIT_WEIGHT = 2
 EXIT_SECONDS = int(os.environ.get("EXIT_SECONDS", "60"))
 
 RESULT = re.compile(r"Test Case '-\[(\w+)\.(\w+) (\w+)\]' (passed|failed|skipped) \(([\d.]+) seconds\)")
+EXECUTED = re.compile(r"Executed (\d+) tests?, with 0 failures")
 ERROR = re.compile(r"error: -\[(\w+)\.(\w+) (\w+)\] : (.*)")
 
 
@@ -157,10 +158,12 @@ def xcodebuild(app_dir, simulator, extra, limit, on_line):
 def run_tests(app_dir, simulator, tests, repeat, limit, label):
     """Runs the tests and returns {test: [{"ok", "skipped", "seconds", "errors"}, ...]}."""
     attempts, errors, tail = {}, {}, []
+    expected = {t: sum(name.startswith(t + "/") for name in tests) for t in (UNIT, UI)}
+    clean, target = set(), None
     total, failed = len(tests) * repeat, 0
 
     def on_line(line):
-        nonlocal failed
+        nonlocal failed, target
         tail.append(line)
         del tail[:-40]
         error = ERROR.search(line)
@@ -168,9 +171,15 @@ def run_tests(app_dir, simulator, tests, repeat, limit, label):
             key = "/".join(error.group(1, 2, 3))
             errors.setdefault(key, []).append(error.group(4)[:500])
             return False
+        # The app's own output can garble a test's result line. Xcode's total for
+        # the target still shows that every one of its tests ran and passed.
+        whole = EXECUTED.search(line)
+        if whole and target and repeat == 1 and int(whole.group(1)) == expected[target]:
+            clean.add(target)
         result = RESULT.search(line)
         if not result:
-            return False
+            return clean == {t for t in expected if expected[t]}
+        target = result.group(1)
         key = "/".join(result.group(1, 2, 3))
         ok = result.group(4) != "failed"
         failed += not ok
@@ -191,6 +200,9 @@ def run_tests(app_dir, simulator, tests, repeat, limit, label):
     if repeat > 1:
         extra += ["-test-iterations", str(repeat), "-test-repetition-relaunch-enabled", "YES"]
     finished = xcodebuild(app_dir, simulator, extra, limit, on_line)
+    for test in tests:
+        if test not in attempts and test.split("/")[0] in clean:
+            attempts[test] = [{"ok": True, "skipped": False, "seconds": 0, "errors": []}]
     return attempts, finished, tail
 
 
