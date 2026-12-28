@@ -25,8 +25,6 @@ name: Lip Reading tests
 #                         statuses: Read and write
 
 on:
-  push: # TEMPORARY: to time a run before this is on main
-    branches: [claude/project-thread-ohu6hv]
   workflow_dispatch:
     inputs:
       branch:
@@ -55,9 +53,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  BRANCH: ${{ inputs.branch || 'main' }}
-  ONLY: ${{ inputs.only || 'LipReadingTests' }}
-  REPEAT: ${{ inputs.repeat || '1' }}
+  BRANCH: ${{ inputs.branch }}
+  ONLY: ${{ inputs.only }}
+  REPEAT: ${{ inputs.repeat }}
   RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
 jobs:
@@ -89,7 +87,7 @@ jobs:
         with:
           repository: marklovely/LipReading
           token: ${{ secrets.LIPREADING_CI_TOKEN || secrets.FINANCE_APP_CI_TOKEN }}
-          ref: ${{ inputs.branch || 'main' }}
+          ref: ${{ inputs.branch }}
           path: app
           persist-credentials: false
       - id: commit
