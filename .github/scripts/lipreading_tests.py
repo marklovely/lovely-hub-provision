@@ -18,8 +18,10 @@ import base64
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
+import threading
 import time
 
 REPO = "marklovely/LipReading"
@@ -31,6 +33,8 @@ MACS = 4
 SKIPPED_CLASSES = {"AppStoreScreenshots", "LipReadingUITestsLaunchTests"}
 # The unit tests go to the first Mac and take about as long as two UI tests.
 UNIT_WEIGHT = 2
+# How long xcodebuild may take to exit after its last test.
+EXIT_SECONDS = int(os.environ.get("EXIT_SECONDS", "60"))
 
 RESULT = re.compile(r"Test Case '-\[(\w+)\.(\w+) (\w+)\]' (passed|failed|skipped) \(([\d.]+) seconds\)")
 ERROR = re.compile(r"error: -\[(\w+)\.(\w+) (\w+)\] : (.*)")
@@ -118,18 +122,36 @@ def newest_pro_max():
 
 
 def xcodebuild(app_dir, simulator, extra, limit, on_line):
-    """Runs xcodebuild, giving each output line to on_line. False if it failed or ran out of time."""
+    """Runs xcodebuild, giving each output line to on_line. False if it failed or ran out of time.
+
+    xcodebuild sometimes hangs after its last test. Once on_line returns True,
+    meaning everything is in, it gets a minute to exit and is then stopped.
+    """
     command = ["xcodebuild", "-project", "LipReading.xcodeproj", "-scheme", "LipReading",
                "-destination", f"id={simulator}",
                "-derivedDataPath", os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), "derived"),
                "-parallel-testing-enabled", "NO", "CODE_SIGNING_ALLOWED=NO"] + extra
-    # perl's alarm ends xcodebuild at the limit, even while it prints nothing.
-    process = subprocess.Popen(["perl", "-e", "alarm shift; exec @ARGV", str(limit)] + command,
-                               cwd=app_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                               text=True, errors="replace")
+    # In a process group of its own, so that stopping it stops its helpers too:
+    # one left behind would keep the output open and this script waiting.
+    process = subprocess.Popen(command, cwd=app_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               text=True, errors="replace", start_new_session=True)
+
+    def stop():
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    timers = [threading.Timer(limit, stop)]
+    timers[0].start()
     for line in process.stdout:
-        on_line(line.rstrip("\n"))
-    return process.wait() == 0
+        if on_line(line.rstrip("\n")) and len(timers) == 1:
+            timers.append(threading.Timer(EXIT_SECONDS, stop))
+            timers[1].start()
+    code = process.wait()
+    for timer in timers:
+        timer.cancel()
+    return code == 0
 
 
 def run_tests(app_dir, simulator, tests, repeat, limit, label):
@@ -145,10 +167,10 @@ def run_tests(app_dir, simulator, tests, repeat, limit, label):
         if error:
             key = "/".join(error.group(1, 2, 3))
             errors.setdefault(key, []).append(error.group(4)[:500])
-            return
+            return False
         result = RESULT.search(line)
         if not result:
-            return
+            return False
         key = "/".join(result.group(1, 2, 3))
         ok = result.group(4) != "failed"
         failed += not ok
@@ -159,6 +181,7 @@ def run_tests(app_dir, simulator, tests, repeat, limit, label):
         # Unit tests finish in milliseconds: print every tenth of them.
         if not ok or key.startswith(UI + "/") or done % 10 == 0 or done == total:
             print(f"{label}: {done} of {total} done, {done - failed} passed, {failed} failed", flush=True)
+        return done >= total
 
     # A whole target or class would also work, but naming each test keeps every Mac to its own share.
     extra = ["test-without-building"] + [f"-only-testing:{t}" for t in tests]
