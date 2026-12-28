@@ -76,7 +76,7 @@ jobs:
           if ! printf '%s' "$BRANCH" | grep -Eq '^[A-Za-z0-9._/-]+$'; then
             echo "::error::Branch name has characters that aren't allowed."; exit 1
           fi
-          if ! printf '%s' "$ONLY" | grep -Eq '^[A-Za-z0-9_/, ]*$'; then
+          if [ -n "$ONLY" ] && ! printf '%s' "$ONLY" | grep -Eq '^[A-Za-z0-9_/, ]*$'; then
             echo "::error::'only' takes class and test names separated by commas."; exit 1
           fi
           if [ -z "$TOKEN" ]; then
