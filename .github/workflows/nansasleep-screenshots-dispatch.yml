@@ -1,0 +1,197 @@
+name: Nan's Asleep App Store screenshots
+
+# Takes the App Store screenshots of the private marklovely/nans-asleep iOS app
+# on GitHub's free macOS runners (this repo is public), or uploads reviewed ones
+# to App Store Connect. Started by hand (Actions > this workflow > Run workflow).
+#
+#   take    runs `fastlane ios screenshots` on the given nans-asleep branch and
+#           commits the PNGs in fastlane/screenshots, and the website's
+#           smaller copies in website/assets/screens, back to that same branch,
+#           so they are reviewed privately in its nans-asleep pull request.
+#           Never on main. iPhone and iPad are separate jobs that run at the same
+#           time; `device` picks one of them.
+#   upload  runs `fastlane ios upload_screenshots` on the given branch (main once
+#           the screenshots are merged): replaces the screenshots of the version
+#           being prepared in App Store Connect. Nothing is submitted.
+#
+# This repo is public, so its logs are world-readable:
+#   - the screenshots are never uploaded as artifacts; they go only to the
+#     private nans-asleep branch
+#   - the fastlane/xcodebuild output stays on the runner; the log shows only the
+#     screenshot names and, on failure, the error lines
+#   - tokens are only passed to actions/checkout, gh and git (masked by Actions)
+#     and not left in .git/config
+#
+# Secrets:
+#   NANSASLEEP_CI_TOKEN   (or FINANCE_APP_CI_TOKEN) fine-grained PAT on
+#                         marklovely/nans-asleep. "take" needs
+#                         Contents: Read and write (it pushes the screenshots)
+#   ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_P8   App Store Connect API key ("upload")
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: nans-asleep branch (take - its screenshots are committed back to it; upload - use main)
+        required: true
+        type: string
+      action:
+        description: take = take screenshots, upload = send the branch's screenshots to App Store Connect
+        required: true
+        type: choice
+        options: [take, upload]
+        default: take
+      device:
+        description: take only - which screenshots. both runs the iPhone and iPad jobs at the same time
+        required: false
+        type: choice
+        options: [both, iphone, ipad]
+        default: both
+
+run-name: Nan's Asleep screenshots (${{ inputs.action }}${{ inputs.action == 'take' && format(' {0}', inputs.device) || '' }} ${{ inputs.branch }})
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nansasleep-screenshots
+  cancel-in-progress: false
+
+jobs:
+  screenshots:
+    name: screenshots/${{ inputs.action }}/${{ matrix.device }}
+    runs-on: xcode-27
+    timeout-minutes: 60
+    strategy:
+      # One device failing doesn't throw away the other's screenshots.
+      fail-fast: false
+      matrix:
+        # upload is one job: it sends every screenshot on the branch together.
+        device: ${{ fromJSON(inputs.action == 'upload' && '["all"]' || inputs.device == 'both' && '["iphone", "ipad"]' || format('["{0}"]', inputs.device)) }}
+    env:
+      FASTLANE_SKIP_UPDATE_CHECK: "1"
+      FASTLANE_HIDE_CHANGELOG: "1"
+      FASTLANE_OPT_OUT_USAGE: "1"
+      FASTLANE_DISABLE_COLORS: "1"
+      LC_ALL: en_US.UTF-8
+      LANG: en_US.UTF-8
+      BRANCH: ${{ inputs.branch }}
+      ACTION: ${{ inputs.action }}
+      # Read by the screenshots lane in nans-asleep.
+      SCREENSHOT_KIND: ${{ matrix.device }}
+    steps:
+      - name: Check inputs and secrets
+        env:
+          TOKEN: ${{ secrets.NANSASLEEP_CI_TOKEN || secrets.FINANCE_APP_CI_TOKEN }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          if ! printf '%s' "$BRANCH" | grep -Eq '^[A-Za-z0-9._/-]+$'; then
+            echo "::error::Branch name has characters that aren't allowed."; exit 1
+          fi
+          if [ "$ACTION" = take ] && [ "$BRANCH" = main ]; then
+            echo "::error::take commits to the branch, so it never runs on main. Use a PR branch."; exit 1
+          fi
+          missing=""
+          [ -n "$TOKEN" ] || missing="$missing NANSASLEEP_CI_TOKEN"
+          if [ "$ACTION" = upload ]; then
+            for name in ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_P8; do
+              [ -n "${!name}" ] || missing="$missing $name"
+            done
+          fi
+          if [ -n "$missing" ]; then
+            echo "::error::Missing secrets in lovely-hub-provision:$missing"; exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          repository: marklovely/nans-asleep
+          token: ${{ secrets.NANSASLEEP_CI_TOKEN || secrets.FINANCE_APP_CI_TOKEN }}
+          ref: ${{ inputs.branch }}
+          persist-credentials: false
+
+      - name: Take or upload the screenshots
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          set -uo pipefail
+          # sed reads all of the output (head would close the pipe and crash xcodebuild).
+          echo "$(xcodebuild -version | sed -n 1p), $ACTION on nans-asleep $BRANCH ($(git rev-parse --short HEAD))"
+          log="$RUNNER_TEMP/fastlane.log"
+          code=0
+          if [ "$ACTION" = take ]; then
+            fastlane ios screenshots >"$log" 2>&1 || code=$?
+          else
+            fastlane ios upload_screenshots >"$log" 2>&1 || code=$?
+          fi
+          sed -E 's/\x1b\[[0-9;]*m//g' "$log" \
+            | grep -E 'Taking screenshots on|Screenshot: |Uploading [0-9]+ screenshots|Uploaded [0-9]+ screenshots' \
+            | sed -E 's/^\[[0-9:]+\]: //' | cut -c1-200 || true
+          if [ "$code" -ne 0 ]; then
+            echo "FAILED (exit $code). Error lines:"
+            sed -E 's/\x1b\[[0-9;]*m//g' "$log" \
+              | grep -E '^\[!\]|error: |Failing tests|failed - |XCTAssert|not found|did not (appear|open|start)|Test Case .* failed|✖|✗|Failed to |Timed out|Lost connection|does not have a process|crash|▸ +[A-Za-z]+(Tests|Screenshots)|test[A-Z][A-Za-z]+\(\)' \
+              | sed -E "s#$GITHUB_WORKSPACE/##g" | cut -c1-200 | sort -u | head -40 || true
+          fi
+          rm -f "$log"
+          exit "$code"
+
+      - name: Commit the screenshots to the nans-asleep branch
+        if: inputs.action == 'take'
+        env:
+          TOKEN: ${{ secrets.NANSASLEEP_CI_TOKEN || secrets.FINANCE_APP_CI_TOKEN }}
+        run: |
+          set -euo pipefail
+          case "$SCREENSHOT_KIND" in
+            iphone) prefix=iPhone ;;
+            ipad)   prefix=iPad ;;
+          esac
+          taken="$RUNNER_TEMP/taken"
+          mkdir -p "$taken"
+          (cd fastlane/screenshots && find . -name "$prefix*.png" -print0 | tar -cf - --null -T -) | tar -xf - -C "$taken"
+          if [ -z "$(find "$taken" -name '*.png' -print -quit)" ]; then
+            echo "::error::No $prefix screenshots were taken."; exit 1
+          fi
+          # The iPhone job also makes the smaller pictures for the website's home page.
+          site=website/assets/screens
+          if [ "$prefix" = iPhone ]; then
+            mkdir -p "$RUNNER_TEMP/site"
+            cp "$site"/*.jpg "$RUNNER_TEMP/site/"
+          fi
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::$auth"
+          remote() { git -c http.extraheader="AUTHORIZATION: basic $auth" "$@"; }
+          url=https://github.com/marklovely/nans-asleep.git
+          # The other device's job commits to the same branch, so start from its newest
+          # commit, change only this device's files, and try again if the push loses a race.
+          for attempt in 1 2 3 4 5; do
+            remote fetch -q --depth 1 "$url" "refs/heads/$BRANCH"
+            git checkout -q -f --detach FETCH_HEAD
+            mkdir -p fastlane/screenshots
+            find fastlane/screenshots -name "$prefix*.png" -delete
+            cp -R "$taken/." fastlane/screenshots/
+            git add -A -- fastlane/screenshots
+            if [ "$prefix" = iPhone ]; then
+              mkdir -p "$site"
+              cp "$RUNNER_TEMP/site"/*.jpg "$site/"
+              git add -A -- "$site"
+            fi
+            if git diff --cached --quiet; then
+              echo "The $prefix screenshots haven't changed."; exit 0
+            fi
+            count=$(git diff --cached --name-only | grep -cE '\.(png|jpg)$' || true)
+            git -c user.name="github-actions[bot]" \
+                -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+                commit -q -m "chore: update App Store screenshots ($prefix) [skip ci]"
+            if remote push -q "$url" "HEAD:refs/heads/$BRANCH"; then pushed=yes; break; fi
+            sleep $((attempt * 5))
+          done
+          if [ "${pushed:-}" != yes ]; then
+            echo "::error::Could not push the $prefix screenshots."; exit 1
+          fi
+          echo "Committed $count changed $prefix screenshots to nans-asleep $BRANCH ($(git rev-parse --short HEAD))"
+          echo "### Screenshots committed to nans-asleep \`$BRANCH\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "Review them in that branch's pull request." >> "$GITHUB_STEP_SUMMARY"
