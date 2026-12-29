@@ -46,6 +46,9 @@ EXIT_SECONDS = int(os.environ.get("EXIT_SECONDS", "60"))
 
 RESULT = re.compile(r"Test Case '-\[(\w+)\.(\w+) (\w+)\]' (passed|failed|skipped) \(([\d.]+) seconds\)")
 EXECUTED = re.compile(r"Executed (\d+) tests?, with 0 failures")
+# Xcode's own list at the end. A test that timed out or crashed is only named here.
+FAILING = re.compile(r"^\s+(?:-\[)?(?:\w+\.)?(\w+)[. ](test\w+)(?:\(\)|\])?\s*$")
+CUT_SHORT = re.compile(r"Restarting after|exceeded execution time allowance|[Cc]rashed")
 ERROR = re.compile(r"error: -\[(\w+)\.(\w+) (\w+)\] : (.*)")
 
 
@@ -170,12 +173,23 @@ def run_tests(app_dir, simulator, tests, repeat, limit, label):
     attempts, errors, tail = {}, {}, []
     expected = {t: sum(name.startswith(t + "/") for name in tests) for t in (UNIT, UI)}
     clean, target = set(), None
+    listing, named, reasons = False, set(), []
     total, failed = len(tests) * repeat, 0
 
     def on_line(line):
-        nonlocal failed, target
+        nonlocal failed, target, listing
         tail.append(line)
         del tail[:-40]
+        if CUT_SHORT.search(line):
+            reasons.append(line.strip()[:500])
+        if line.startswith("Failing tests:"):
+            listing = True
+        elif listing and line.strip():
+            name = FAILING.match(line)
+            if name:
+                named.add("/".join(name.groups()))
+            elif not line[0].isspace():
+                listing = False
         error = ERROR.search(line)
         if error:
             key = "/".join(error.group(1, 2, 3))
@@ -215,6 +229,10 @@ def run_tests(app_dir, simulator, tests, repeat, limit, label):
         extra += ["-test-iterations", str(repeat), "-test-repetition-relaunch-enabled", "YES"]
     finished = xcodebuild(app_dir, simulator, extra, limit, on_line)
     for test in tests:
+        # Without this, a test that timed out and then passed would look like a clean pass.
+        if test not in attempts and test.split("/", 1)[1] in named:
+            attempts[test] = [{"ok": False, "skipped": False, "seconds": 0, "errors":
+                               errors.pop(test, []) + (reasons[-3:] or ["Timed out or crashed"])}]
         if test not in attempts and test.split("/")[0] in clean:
             attempts[test] = [{"ok": True, "skipped": False, "seconds": 0, "errors": []}]
     return attempts, finished, tail
