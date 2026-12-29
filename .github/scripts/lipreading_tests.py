@@ -5,7 +5,8 @@
   run     build the app and run one Mac's share of the tests
   upload  save one Mac's results to the test-results branch of LipReading
   finish  join every Mac's results into one summary, saved to that branch and
-          reported as the commit status "tests" on the LipReading commit
+          reported as the commit status "tests" (or "tests (iPad)") on the
+          LipReading commit
 
 The tests are read from the Swift files of the commit being tested, so new ones
 are picked up without a change here.
@@ -28,6 +29,8 @@ REPO = "marklovely/LipReading"
 RESULTS_BRANCH = "test-results"
 UNIT, UI = "LipReadingTests", "LipReadingUITests"
 MACS = 4
+IPAD = os.environ.get("DEVICE") == "ipad"
+STATUS = "tests (iPad)" if IPAD else "tests"
 # AppStoreScreenshots only takes pictures. The launch test repeats for every
 # device setting (over 140 times) and never finishes in time.
 SKIPPED_CLASSES = {"AppStoreScreenshots", "LipReadingUITestsLaunchTests"}
@@ -106,19 +109,21 @@ def minutes(seconds):
     return f"{int(seconds) // 60}m {int(seconds) % 60:02d}s"
 
 
-def newest_pro_max():
+def newest_simulator():
+    """The newest iPhone Pro Max, or the newest 13-inch iPad (a Pro before an Air)."""
+    wanted = r"iPad (Pro|Air) 13-inch \(M(\d+)\)$" if IPAD else r"iPhone( )(\d+) Pro Max$"
     listing = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "--json"]))
     best = None
     for runtime, devices in listing["devices"].items():
         version = re.search(r"iOS-(\d+)-(\d+)", runtime)
         for device in devices:
-            model = re.match(r"iPhone (\d+) Pro Max$", device["name"])
+            model = re.match(wanted, device["name"])
             if version and model:
-                rank = (int(version.group(1)), int(version.group(2)), int(model.group(1)))
+                rank = (int(version.group(1)), int(version.group(2)), model.group(1) == "Pro", int(model.group(2)))
                 if best is None or rank > best[0]:
                     best = (rank, device)
     if best is None:
-        sys.exit("::error::No iPhone Pro Max simulator is installed.")
+        sys.exit(f"::error::No {'13-inch iPad' if IPAD else 'iPhone Pro Max'} simulator is installed.")
     return best[1]
 
 
@@ -238,7 +243,7 @@ def run(args):
 
     save()
     print(f"Mac {args.mac} of {args.macs}: {len(tests)} tests", flush=True)
-    device = newest_pro_max()
+    device = newest_simulator()
     clock("Find the simulator", started)
 
     # The simulator starts up while the app builds.
@@ -350,7 +355,7 @@ def folder(run_id):
 
 def set_status(sha, state, description, url):
     gh(f"repos/{REPO}/statuses/{sha}", "POST",
-       {"state": state, "context": "tests", "description": description[:140], "target_url": url})
+       {"state": state, "context": STATUS, "description": description[:140], "target_url": url})
 
 
 def upload(args):
@@ -360,7 +365,7 @@ def upload(args):
 
 def summary(reports, absent, args):
     counts = count(reports)
-    lines = [f"# Tests for `{args.branch}`", "", f"Commit {args.sha[:7]}: **{describe(counts)}**.",
+    lines = [f"# {'iPad tests' if IPAD else 'Tests'} for `{args.branch}`", "", f"Commit {args.sha[:7]}: **{describe(counts)}**.",
              f"[Run log]({args.run_url})", ""]
     for mac in absent:
         lines += [f"**Mac {mac} sent no results.** It was cancelled, ran out of time or failed early.", ""]

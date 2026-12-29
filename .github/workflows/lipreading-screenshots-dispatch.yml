@@ -7,7 +7,8 @@ name: Lip Reading App Store screenshots
 #   take    runs `fastlane ios screenshots` on the given LipReading branch and
 #           commits the PNGs in fastlane/screenshots back to that same branch,
 #           so they are reviewed privately in its LipReading pull request.
-#           Never on main.
+#           Never on main. iPhone and iPad are separate jobs that run at the same
+#           time; `device` picks one of them.
 #   upload  runs `fastlane ios upload_screenshots` on the given branch (main once
 #           the screenshots are merged): replaces the screenshots of the version
 #           being prepared in App Store Connect. Nothing is submitted.
@@ -39,8 +40,14 @@ on:
         type: choice
         options: [take, upload]
         default: take
+      device:
+        description: take only - which screenshots. both runs the iPhone and iPad jobs at the same time
+        required: false
+        type: choice
+        options: [both, iphone, ipad]
+        default: both
 
-run-name: Lip Reading screenshots (${{ inputs.action }} ${{ inputs.branch }})
+run-name: Lip Reading screenshots (${{ inputs.action }}${{ inputs.action == 'take' && format(' {0}', inputs.device) || '' }} ${{ inputs.branch }})
 
 permissions:
   contents: read
@@ -51,9 +58,15 @@ concurrency:
 
 jobs:
   screenshots:
-    name: screenshots/${{ inputs.action }}
+    name: screenshots/${{ inputs.action }}/${{ matrix.device }}
     runs-on: xcode-27
     timeout-minutes: 60
+    strategy:
+      # One device failing doesn't throw away the other's screenshots.
+      fail-fast: false
+      matrix:
+        # upload is one job: it sends every screenshot on the branch together.
+        device: ${{ fromJSON(inputs.action == 'upload' && '["all"]' || inputs.device == 'both' && '["iphone", "ipad"]' || format('["{0}"]', inputs.device)) }}
     env:
       FASTLANE_SKIP_UPDATE_CHECK: "1"
       FASTLANE_HIDE_CHANGELOG: "1"
@@ -63,6 +76,8 @@ jobs:
       LANG: en_US.UTF-8
       BRANCH: ${{ inputs.branch }}
       ACTION: ${{ inputs.action }}
+      # Read by the screenshots lane in LipReading.
+      SCREENSHOT_KIND: ${{ matrix.device }}
     steps:
       - name: Check inputs and secrets
         env:
@@ -117,7 +132,7 @@ jobs:
           if [ "$code" -ne 0 ]; then
             echo "FAILED (exit $code). Error lines:"
             sed -E 's/\x1b\[[0-9;]*m//g' "$log" \
-              | grep -E '^\[!\]|error: |Failing tests|failed - |XCTAssert|not found|did not (appear|open|start)|Test Case .* failed' \
+              | grep -E '^\[!\]|error: |Failing tests|failed - |XCTAssert|not found|did not (appear|open|start)|Test Case .* failed|✖|✗|Failed to |Timed out|Lost connection|does not have a process|crash|▸ +[A-Za-z]+(Tests|Screenshots)|test[A-Z][A-Za-z]+\(\)' \
               | sed -E "s#$GITHUB_WORKSPACE/##g" | cut -c1-200 | sort -u | head -40 || true
           fi
           rm -f "$log"
@@ -129,18 +144,41 @@ jobs:
           TOKEN: ${{ secrets.LIPREADING_CI_TOKEN || secrets.FINANCE_APP_CI_TOKEN }}
         run: |
           set -euo pipefail
-          git add -A fastlane/screenshots
-          if git diff --cached --quiet; then
-            echo "The screenshots haven't changed."; exit 0
+          case "$SCREENSHOT_KIND" in
+            iphone) prefix=iPhone ;;
+            ipad)   prefix=iPad ;;
+          esac
+          taken="$RUNNER_TEMP/taken"
+          mkdir -p "$taken"
+          (cd fastlane/screenshots && find . -name "$prefix*.png" -print0 | tar -cf - --null -T -) | tar -xf - -C "$taken"
+          if [ -z "$(find "$taken" -name '*.png' -print -quit)" ]; then
+            echo "::error::No $prefix screenshots were taken."; exit 1
           fi
-          count=$(git diff --cached --name-only | grep -c '\.png$' || true)
-          git -c user.name="github-actions[bot]" \
-              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
-              commit -q -m "chore: update App Store screenshots [skip ci]"
           auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
           echo "::add-mask::$auth"
-          git -c http.extraheader="AUTHORIZATION: basic $auth" \
-              push -q https://github.com/marklovely/LipReading.git "HEAD:refs/heads/$BRANCH"
-          echo "Committed $count changed screenshots to LipReading $BRANCH ($(git rev-parse --short HEAD))"
+          remote() { git -c http.extraheader="AUTHORIZATION: basic $auth" "$@"; }
+          url=https://github.com/marklovely/LipReading.git
+          # The other device's job commits to the same branch, so start from its newest
+          # commit, change only this device's files, and try again if the push loses a race.
+          for attempt in 1 2 3 4 5; do
+            remote fetch -q --depth 1 "$url" "refs/heads/$BRANCH"
+            git checkout -q -f --detach FETCH_HEAD
+            find fastlane/screenshots -name "$prefix*.png" -delete
+            cp -R "$taken/." fastlane/screenshots/
+            git add -A -- fastlane/screenshots
+            if git diff --cached --quiet; then
+              echo "The $prefix screenshots haven't changed."; exit 0
+            fi
+            count=$(git diff --cached --name-only | grep -c '\.png$' || true)
+            git -c user.name="github-actions[bot]" \
+                -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+                commit -q -m "chore: update App Store screenshots ($prefix) [skip ci]"
+            if remote push -q "$url" "HEAD:refs/heads/$BRANCH"; then pushed=yes; break; fi
+            sleep $((attempt * 5))
+          done
+          if [ "${pushed:-}" != yes ]; then
+            echo "::error::Could not push the $prefix screenshots."; exit 1
+          fi
+          echo "Committed $count changed $prefix screenshots to LipReading $BRANCH ($(git rev-parse --short HEAD))"
           echo "### Screenshots committed to LipReading \`$BRANCH\`" >> "$GITHUB_STEP_SUMMARY"
           echo "Review them in that branch's pull request." >> "$GITHUB_STEP_SUMMARY"
