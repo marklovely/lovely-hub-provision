@@ -132,7 +132,7 @@ jobs:
           if [ "$code" -ne 0 ]; then
             echo "FAILED (exit $code). Error lines:"
             sed -E 's/\x1b\[[0-9;]*m//g' "$log" \
-              | grep -E '^\[!\]|error: |Failing tests|failed - |XCTAssert|not found|did not (appear|open|start)|Test Case .* failed' \
+              | grep -E '^\[!\]|error: |Failing tests|failed - |XCTAssert|not found|did not (appear|open|start)|Test Case .* failed|✖|✗|Failed to |Timed out|Lost connection|does not have a process|crash|▸ +[A-Za-z]+(Tests|Screenshots)|test[A-Z][A-Za-z]+\(\)' \
               | sed -E "s#$GITHUB_WORKSPACE/##g" | cut -c1-200 | sort -u | head -40 || true
           fi
           rm -f "$log"
