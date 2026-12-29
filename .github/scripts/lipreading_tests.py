@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
-"""Runs the Lip Reading tests for lipreading-tests-dispatch.yml.
+"""Runs an iPhone game's tests, for lipreading-tests-dispatch.yml and
+nansasleep-tests-dispatch.yml. APP chooses the game: LipReading (the default) or
+NansAsleep. With COVERAGE=true it also reports how much of the app's code ran.
 
   plan    how many Macs a run needs (prints a GitHub Actions output line)
   run     build the app and run one Mac's share of the tests
-  upload  save one Mac's results to the test-results branch of LipReading
+  upload  save one Mac's results to the test-results branch of the app's repo
   finish  join every Mac's results into one summary, saved to that branch and
           reported as the commit status "tests" (or "tests (iPad)") on the
-          LipReading commit
+          app's commit
 
 The tests are read from the Swift files of the commit being tested, so new ones
 are picked up without a change here.
 
 This repo is public: only print counts and timings. Test names and error
-messages go to the private LipReading repo.
+messages go to the app's own private repo.
 """
 import argparse
 import base64
@@ -25,9 +27,12 @@ import sys
 import threading
 import time
 
-REPO = "marklovely/LipReading"
+APP = os.environ.get("APP") or "LipReading"
+REPOS = {"LipReading": "marklovely/LipReading", "NansAsleep": "marklovely/nans-asleep"}
+REPO = REPOS[APP]
 RESULTS_BRANCH = "test-results"
-UNIT, UI = "LipReadingTests", "LipReadingUITests"
+UNIT, UI = f"{APP}Tests", f"{APP}UITests"
+COVERAGE = os.environ.get("COVERAGE") == "true"
 MACS = 4
 IPAD = os.environ.get("DEVICE") == "ipad"
 STATUS = "tests (iPad)" if IPAD else "tests"
@@ -133,7 +138,7 @@ def xcodebuild(app_dir, simulator, extra, limit, on_line):
     xcodebuild sometimes hangs after its last test. Once on_line returns True,
     meaning everything is in, it gets a minute to exit and is then stopped.
     """
-    command = ["xcodebuild", "-project", "LipReading.xcodeproj", "-scheme", "LipReading",
+    command = ["xcodebuild", "-project", f"{APP}.xcodeproj", "-scheme", APP,
                "-destination", f"id={simulator}",
                "-derivedDataPath", os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), "derived"),
                "-parallel-testing-enabled", "NO", "CODE_SIGNING_ALLOWED=NO"] + extra
@@ -202,6 +207,10 @@ def run_tests(app_dir, simulator, tests, repeat, limit, label):
     # Ends a stalled test after two minutes instead of losing the whole run.
     extra += ["-test-timeouts-enabled", "YES", "-default-test-execution-time-allowance", "120",
               "-maximum-test-execution-time-allowance", "180"]
+    if COVERAGE:
+        bundle = os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), f"run-{len(BUNDLES)}.xcresult")
+        BUNDLES.append(bundle)
+        extra += coverage_flags() + ["-resultBundlePath", bundle]
     if repeat > 1:
         extra += ["-test-iterations", str(repeat), "-test-repetition-relaunch-enabled", "YES"]
     finished = xcodebuild(app_dir, simulator, extra, limit, on_line)
@@ -209,6 +218,67 @@ def run_tests(app_dir, simulator, tests, repeat, limit, label):
         if test not in attempts and test.split("/")[0] in clean:
             attempts[test] = [{"ok": True, "skipped": False, "seconds": 0, "errors": []}]
     return attempts, finished, tail
+
+
+# The result bundles of this Mac's test runs, for the coverage.
+BUNDLES = []
+
+
+def coverage_flags():
+    return ["-enableCodeCoverage", "YES"] if COVERAGE else []
+
+
+def covered_lines(app_dir):
+    """{file: {"lines": [every line of code], "run": [the ones that ran]}} for the app's own code.
+
+    Coverage is an extra: if Xcode can't give it, the tests still count.
+    """
+    found = {}
+    root = os.path.realpath(os.path.join(app_dir, APP)) + os.sep
+    for bundle in BUNDLES:
+        try:
+            files = json.loads(subprocess.check_output(
+                ["xcrun", "xccov", "view", "--archive", "--json", bundle], stderr=subprocess.DEVNULL, timeout=300))
+        except (subprocess.SubprocessError, ValueError):
+            print("::warning::Could not read the coverage of one run.")
+            continue
+        for path, lines in files.items():
+            path = os.path.realpath(path)
+            if not path.startswith(root):
+                continue
+            entry = found.setdefault(path[len(root):], {"lines": set(), "run": set()})
+            for line in lines:
+                if line.get("isExecutable"):
+                    entry["lines"].add(line["line"])
+                    if line.get("executionCount", 0) > 0:
+                        entry["run"].add(line["line"])
+    return {name: {key: sorted(value) for key, value in entry.items()} for name, entry in found.items()}
+
+
+def coverage_summary(reports):
+    """Joins every Mac's coverage. Returns (percent or None, lines for the summary)."""
+    files = {}
+    for report in reports:
+        for name, entry in report.get("coverage", {}).items():
+            joined = files.setdefault(name, (set(), set()))
+            joined[0].update(entry["lines"])
+            joined[1].update(entry["run"])
+    total = sum(len(lines) for lines, _ in files.values())
+    if not total:
+        return None, []
+    percent = 100 * sum(len(ran) for _, ran in files.values()) / total
+    text = ["## Code covered", "", f"**{percent:.1f}%** of the app's code ran during these tests.", "",
+            "| File | Covered | Lines that never ran |", "| --- | --- | --- |"]
+    for name, (lines, ran) in sorted(files.items(), key=lambda f: len(f[1][1]) / max(1, len(f[1][0]))):
+        spans = []
+        for line in sorted(lines - ran):
+            if spans and line == spans[-1][1] + 1:
+                spans[-1][1] = line
+            else:
+                spans.append([line, line])
+        missed = ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in spans)
+        text.append(f"| {name} | {100 * len(ran) / max(1, len(lines)):.0f}% | {missed} |")
+    return percent, text + [""]
 
 
 def judge(attempts, repeat):
@@ -252,7 +322,7 @@ def run(args):
         ["perl", "-e", "alarm shift; exec @ARGV", "900", "xcrun", "simctl", "bootstatus", device["udid"], "-b"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     build_log = []
-    built = xcodebuild(args.app, device["udid"], ["build-for-testing"], 1200, build_log.append)
+    built = xcodebuild(args.app, device["udid"], ["build-for-testing"] + coverage_flags(), 1200, build_log.append)
     clock("Build", step)
     if not built:
         booting.kill()
@@ -283,6 +353,8 @@ def run(args):
 
     report["tests"] = {t: {"result": judge(attempts.get(t, []), args.repeat), "attempts": attempts.get(t, [])}
                        for t in tests}
+    if COVERAGE:
+        report["coverage"] = covered_lines(args.app)
     save()
     counts = count([report])
     print(f"Mac {args.mac} finished: {describe(counts)}")
@@ -317,7 +389,7 @@ def gh(path, method="GET", body=None, check=True):
         return json.loads(result.stdout) if result.stdout.strip() else {}
     if check:
         code = re.search(r"HTTP \d+", result.stderr)
-        sys.exit(f"::error::GitHub refused a request to LipReading ({code.group(0) if code else 'no answer'}).")
+        sys.exit(f"::error::GitHub refused a request to {REPO} ({code.group(0) if code else 'no answer'}).")
     return None
 
 
@@ -325,7 +397,7 @@ def make_results_branch():
     """Creates the results branch with a history of its own, apart from the app's code."""
     if gh(f"repos/{REPO}/git/ref/heads/{RESULTS_BRANCH}", check=False) is not None:
         return
-    text = ("# Test results\n\nWritten by lipreading-tests-dispatch.yml in lovely-hub-provision. "
+    text = ("# Test results\n\nWritten by the tests workflow in lovely-hub-provision. "
             "One folder per run. Never merge this branch.\n")
     tree = gh(f"repos/{REPO}/git/trees", "POST",
               {"tree": [{"path": "README.md", "mode": "100644", "type": "blob", "content": text}]})
@@ -346,7 +418,7 @@ def save_file(path, text):
         if gh(url, "PUT", body, check=False) is not None:
             return
         time.sleep(2 + attempt * 2)
-    sys.exit("::error::Could not save the results to LipReading.")
+    sys.exit("::error::Could not save the results to the app's repo.")
 
 
 def folder(run_id):
@@ -385,6 +457,7 @@ def summary(reports, absent, args):
                 block += [f"  - {e}" for e in dict.fromkeys(errors)]
         if block:
             lines += [f"## {title}", "", *block, ""]
+    lines += coverage_summary(reports)[1]
     lines += ["## Time on each Mac", ""]
     for report in reports:
         steps = ", ".join(f"{name.lower()} {minutes(s)}" for name, s in report["times"].items())
@@ -411,6 +484,9 @@ def finish(args):
     repeated = any(r["repeat"] > 1 for r in reports)
     passed = not (broken or counts["failed"] or counts["missing"] or (repeated and counts["unreliable"]))
     words = describe(counts) + (". Some Macs did not finish" if broken else "")
+    percent = coverage_summary(reports)[0]
+    if percent is not None:
+        words += f". {percent:.0f}% of the code covered"
     set_status(args.sha, "success" if passed else "failure", words,
                f"https://github.com/{REPO}/blob/{RESULTS_BRANCH}/{path}")
     print(words)
@@ -434,7 +510,7 @@ def plan(args):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=("plan", "run", "upload", "finish"))
-    parser.add_argument("--app", default="app", help="folder with the LipReading checkout")
+    parser.add_argument("--app", default="app", help="folder with the app's checkout")
     parser.add_argument("--only", default="")
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--mac", type=int, default=1)
