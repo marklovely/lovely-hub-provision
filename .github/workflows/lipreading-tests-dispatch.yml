@@ -8,7 +8,7 @@ name: Lip Reading tests
 # so a release can still start.
 #
 # Every Mac tests the same commit: the branch's newest when the run starts.
-# Starting a new run on a branch cancels the one before it. A failed test gets
+# Starting a new run on a branch cancels the one before it for the same device. A failed test gets
 # one more try on the same Mac, and is reported as unreliable if it then passes.
 #
 # This repo is public, so its logs are world-readable:
@@ -42,20 +42,27 @@ on:
         type: choice
         options: ["1", "3", "5", "10"]
         default: "1"
+      device:
+        description: Simulator to test on. The iPad run reports as its own commit status, "tests (iPad)"
+        required: false
+        type: choice
+        options: [iphone, ipad]
+        default: iphone
 
-run-name: Lip Reading tests (${{ inputs.branch }})
+run-name: Lip Reading tests (${{ inputs.device }}, ${{ inputs.branch }})
 
 permissions:
   contents: read
 
 concurrency:
-  group: lipreading-tests-${{ inputs.branch }}
+  group: lipreading-tests-${{ inputs.device }}-${{ inputs.branch }}
   cancel-in-progress: true
 
 env:
   BRANCH: ${{ inputs.branch }}
   ONLY: ${{ inputs.only }}
   REPEAT: ${{ inputs.repeat }}
+  DEVICE: ${{ inputs.device }}
   RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
 jobs:
